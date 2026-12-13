@@ -954,6 +954,10 @@ def measure_site_host_latency(site_host, use_proxy=False, attempts=MIRROR_LATENC
             samples.append(elapsed_ms)
         except Exception as exc:
             errors.append("{0}: {1}".format(type(exc).__name__, exc))
+            if not samples:
+                # A mirror that fails its first probe is down or blocked; don't spend
+                # another two timeouts on it.
+                break
         finally:
             if response is not None:
                 response.close()
@@ -983,10 +987,17 @@ def resolve_site_host(selected_site_host="auto", use_proxy=False):
     if selected != "auto":
         return selected
     finish_line("Measuring mirror latency ({0} tries each)...".format(MIRROR_LATENCY_ATTEMPTS), Ansi.CYAN if supports_color() else None)
-    results = [
-        measure_site_host_latency(site_host, use_proxy=use_proxy, attempts=MIRROR_LATENCY_ATTEMPTS, announce=True)
-        for site_host in SITE_HOSTS
-    ]
+    results = [None] * len(SITE_HOSTS)
+
+    def _probe(index, host):
+        results[index] = measure_site_host_latency(host, use_proxy=use_proxy, attempts=MIRROR_LATENCY_ATTEMPTS, announce=True)
+
+    probes = [threading.Thread(target=_probe, args=(i, h), daemon=True) for i, h in enumerate(SITE_HOSTS)]
+    for t in probes:
+        t.start()
+    for t in probes:
+        t.join()
+    results = [r for r in results if r is not None]
     successful = [item for item in results if item["ok"]]
     if successful:
         selected_result = min(successful, key=lambda item: item["best_ms"])
@@ -1124,6 +1135,62 @@ def finish_line(message, code=None):
     sys.stdout.flush()
 
 
+# Optional hook used when Buzzheavier answers with a Cloudflare "verify you are
+# human" challenge. The GUI sets it to a function (file_id, site_host) -> dict
+# with "redirect", "user_agent" and "cookies" (see buzzheavier_browser.py).
+BROWSER_RESOLVER = None
+
+# Optional hook the GUI sets to a function returning True when the user pressed
+# Pause/Stop; an active download then stops and keeps its .part file.
+CANCEL_CHECK = None
+
+
+class CloudflareChallenge(RuntimeError):
+    pass
+
+
+def is_cloudflare_challenge(status, headers):
+    try:
+        if str(headers.get("cf-mitigated") or "").lower() == "challenge":
+            return True
+        server = str(headers.get("Server") or "").lower()
+    except Exception:
+        return False
+    return status in (403, 429, 503) and "cloudflare" in server
+
+
+def apply_browser_session(user_agent=None, cookies=None):
+    """Reuse a browser's Cloudflare clearance for later requests in this process."""
+    global USER_AGENT
+    if user_agent:
+        USER_AGENT = user_agent
+    session = getattr(requests, "backend", None)
+    jar = getattr(session, "cookies", None)
+    if jar is None:
+        return
+    for cookie in cookies or []:
+        try:
+            jar.set(cookie["name"], cookie["value"], domain=cookie.get("domain") or "", path=cookie.get("path") or "/")
+        except Exception:
+            pass
+
+
+def resolve_with_browser(file_id, site_host):
+    if BROWSER_RESOLVER is None:
+        raise RuntimeError(
+            "Buzzheavier is showing a Cloudflare 'verify you are human' check. "
+            "Use the desktop GUI, which can show the check, or paste a direct /d/ download link."
+        )
+    finish_line(
+        "Cloudflare check for {0}: opening verification window".format(file_id),
+        Ansi.YELLOW if supports_color() else None,
+    )
+    result = BROWSER_RESOLVER(file_id, site_host)
+    apply_browser_session(result.get("user_agent"), result.get("cookies"))
+    finish_line("Verified in browser, got download link.", Ansi.GREEN if supports_color() else None)
+    return result["redirect"]
+
+
 def fetch_download_token(file_id, use_proxy=False, site_host=OFFICIAL_SITE_HOST):
     ensure_requests_available()
     headers = {
@@ -1144,6 +1211,10 @@ def fetch_download_token(file_id, use_proxy=False, site_host=OFFICIAL_SITE_HOST)
                 match = re.search(r'download\?t=([^"\'&\\#]+)', html)
                 if match:
                     return match.group(1)
+            elif is_cloudflare_challenge(response.status_code, response.headers):
+                raise CloudflareChallenge("Cloudflare challenge on file page")
+        except CloudflareChallenge:
+            raise
         except Exception:
             pass
     return None
@@ -1175,6 +1246,8 @@ def request_download_redirect(file_id, use_alt, token=None, use_proxy=False, sit
         stream=False,
     )
     try:
+        if is_cloudflare_challenge(response.status_code, response.headers):
+            raise CloudflareChallenge("Cloudflare challenge: HTTP {0}".format(response.status_code))
         return response.status_code, response.reason, response.headers
     finally:
         response.close()
@@ -1213,7 +1286,24 @@ def ensure_requests_available():
         raise RuntimeError("The requests package is required for transfers. Install it with: python -m pip install -r requirements.txt")
 
 
-def resolve_download_target(file_id, use_proxy=False, site_host=OFFICIAL_SITE_HOST):
+def resolve_download_target(file_id, use_proxy=False, site_host=OFFICIAL_SITE_HOST, allow_browser=True):
+    try:
+        return _resolve_download_target_http(file_id, use_proxy=use_proxy, site_host=site_host)
+    except CloudflareChallenge:
+        if not allow_browser:
+            raise
+        return resolve_with_browser(file_id, site_host)
+    except RuntimeError as exc:
+        if BROWSER_RESOLVER is None or not allow_browser:
+            raise
+        finish_line(
+            "Direct resolve failed ({0}); trying the verification window.".format(exc),
+            Ansi.YELLOW if supports_color() else None,
+        )
+        return resolve_with_browser(file_id, site_host)
+
+
+def _resolve_download_target_http(file_id, use_proxy=False, site_host=OFFICIAL_SITE_HOST):
     token = fetch_download_token(file_id, use_proxy=use_proxy, site_host=site_host)
     if token:
         finish_line(
@@ -1245,6 +1335,8 @@ def resolve_download_target(file_id, use_proxy=False, site_host=OFFICIAL_SITE_HO
                     continue
 
                 return redirect
+            except CloudflareChallenge:
+                raise
             except Exception as exc:
                 last_error = "{0} via {1}: {2}".format(type(exc).__name__, "proxy" if mode else "direct", exc)
         time.sleep(0.5 * attempt)
@@ -1279,6 +1371,8 @@ def resolve_download_target(file_id, use_proxy=False, site_host=OFFICIAL_SITE_HO
                     continue
 
                 return redirect
+            except CloudflareChallenge:
+                raise
             except Exception as exc:
                 last_error = "{0} via {1}: {2}".format(type(exc).__name__, "proxy" if mode else "direct", exc)
         time.sleep(0.35 * attempt)
@@ -1664,6 +1758,15 @@ def download_with_ranges(redirect_parts, filename, total, output_file, threads, 
                 if use_hotkeys:
                     extra_parts.append("[Q]")
                 print_status(kind, percent, speed, eta, elapsed, " ".join(extra_parts), done=done, total=total)
+                if CANCEL_CHECK is not None:
+                    try:
+                        cancelled = CANCEL_CHECK()
+                    except Exception:
+                        cancelled = False
+                    if cancelled:
+                        cancel_event.set()
+                        stop_event.set()
+                        return
                 no_progress_timeout = FIRST_BYTE_TIMEOUT_MULTI if threads > 1 else FIRST_BYTE_TIMEOUT_SINGLE
                 if done == current_size and elapsed >= no_progress_timeout:
                     with lock:

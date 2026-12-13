@@ -44,6 +44,7 @@ if (-not (Test-Command -Command $PythonExe)) {
 $MainScript = Join-Path $ProjectRoot "buzzheavier_gui.py"
 $IconPath = Join-Path $ProjectRoot "assets\buzzheavier.ico"
 $PyInstallerMain = Join-Path $PyInstallerRoot "PyInstaller\__main__.py"
+$WebviewInit = Join-Path $PyInstallerRoot "webview\__init__.py"
 $SpecRoot = Join-Path $BuildRoot "spec"
 $PyInstallerWork = Join-Path $BuildRoot "pyinstaller"
 
@@ -57,10 +58,10 @@ if (Test-Path -LiteralPath $LegacyProxyWrapper) {
     Remove-Item -LiteralPath $LegacyProxyWrapper -Force
 }
 
-if (-not (Test-Path -LiteralPath $PyInstallerMain)) {
+if (-not (Test-Path -LiteralPath $PyInstallerMain) -or -not (Test-Path -LiteralPath $WebviewInit)) {
     $prevErrorAction = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $PythonExe -m pip install --disable-pip-version-check --upgrade --target $PyInstallerRoot pyinstaller requests curl_cffi 2>&1 | ForEach-Object { "$_" }
+    & $PythonExe -m pip install --disable-pip-version-check --upgrade --target $PyInstallerRoot pyinstaller requests curl_cffi pywebview 2>&1 | ForEach-Object { "$_" }
     $pipExitCode = $LASTEXITCODE
     $ErrorActionPreference = $prevErrorAction
 
@@ -93,6 +94,10 @@ $ErrorActionPreference = "Continue"
     --collect-submodules urllib3 `
     --collect-submodules charset_normalizer `
     --collect-data certifi `
+    --hidden-import buzzheavier_browser `
+    --collect-all webview `
+    --collect-submodules clr_loader `
+    --collect-all pythonnet `
     $MainScript 2>&1 | ForEach-Object { "$_" }
 
 $pyiExitCode = $LASTEXITCODE

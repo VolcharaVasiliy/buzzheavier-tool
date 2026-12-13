@@ -26,9 +26,10 @@ except ImportError:
     winsound = None
 
 import buzzheavier_tool as bt
+import buzzheavier_browser
 
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 CORE_CLI_VERSION = "0.2.2"
 GUI_AUTHOR = "Michael A. Gates"
 ORIGINAL_REPO_URL = "https://github.com/VolcharaVasiliy/buzzheavier-tool"
@@ -150,6 +151,48 @@ class StdoutRedirector:
         pass
 
 
+class StdoutRouter:
+    """Single stdout/stderr replacement installed once for the whole app.
+
+    Worker threads used to swap sys.stdout themselves; when the size check and a
+    download overlapped, one of them put the old stdout back while the other was
+    still running, and the download's log and progress went nowhere. Workers now
+    register a redirector here instead; the download/upload one wins over the
+    size-check one, and anything else goes to the log.
+    """
+
+    def __init__(self, default):
+        self._default = default
+        self._routes = []
+        self._lock = threading.Lock()
+
+    def push(self, redirector, priority):
+        with self._lock:
+            self._routes.append((priority, redirector))
+
+    def remove(self, redirector):
+        with self._lock:
+            self._routes = [r for r in self._routes if r[1] is not redirector]
+
+    def _target(self):
+        with self._lock:
+            if not self._routes:
+                return self._default
+            return max(enumerate(self._routes), key=lambda item: (item[1][0], item[0]))[1][1]
+
+    def write(self, text):
+        try:
+            self._target().write(text)
+        except Exception:
+            pass
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
 class BuzzheavierGUI(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -186,6 +229,14 @@ class BuzzheavierGUI(tk.Tk):
         self._apply_theme()
         self._update_telemetry()
         self._check_autosave_session()
+        self._install_edit_context_menu()
+        self._fit_window_to_content()
+
+        self._stdout_router = StdoutRouter(StdoutRedirector(self._log, lambda _: None))
+        sys.stdout = self._stdout_router
+        sys.stderr = self._stdout_router
+        self._site_host_lock = threading.Lock()
+        bt.CANCEL_CHECK = lambda: self.stop_requested
 
     # -------------------------------------------------------------------------
     # THEME ENGINE
@@ -461,7 +512,9 @@ class BuzzheavierGUI(tk.Tk):
 
         # Footer: Active File Progress + Total Progress + Collapsible Log
         footer_frame = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
-        footer_frame.pack(fill=tk.X, padx=14, pady=(4, 12))
+        # Packed at the bottom ahead of the notebook so the footer (and the log,
+        # when shown) keeps its space even when the window is maximized.
+        footer_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=(4, 12), before=self.notebook)
 
         status_row = ttk.Frame(footer_frame, style="Card.TFrame")
         status_row.pack(fill=tk.X, pady=(0, 4))
@@ -473,6 +526,7 @@ class BuzzheavierGUI(tk.Tk):
 
         self.toggle_log_btn = ttk.Button(status_row, text="Show Log ▼", command=self._toggle_log)
         self.toggle_log_btn.pack(side=tk.RIGHT)
+        ttk.Button(status_row, text="Copy Log", command=self._copy_log).pack(side=tk.RIGHT, padx=(0, 6))
 
         bars_frame = ttk.Frame(footer_frame, style="Card.TFrame")
         bars_frame.pack(fill=tk.X, pady=(2, 2))
@@ -647,6 +701,7 @@ class BuzzheavierGUI(tk.Tk):
         ttk.Button(btn_row, text="Import from .txt...", command=self._import_txt_list).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(btn_row, text="Paste from Clipboard", command=self._paste_urls).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(btn_row, text="Scan Sizes Now", command=self._trigger_metadata_scan).pack(side=tk.RIGHT)
+        ttk.Button(btn_row, text="Verify Now (Human Check)", command=self._verify_now).pack(side=tk.RIGHT, padx=(0, 6))
 
         opt_frame = ttk.Frame(self.download_tab)
         opt_frame.pack(fill=tk.X, pady=(0, 8))
@@ -672,11 +727,13 @@ class BuzzheavierGUI(tk.Tk):
         self.tree.heading("size", text="Size")
         self.tree.heading("details", text="Result / Progress Details")
 
-        self.tree.column("status", width=105, anchor=tk.CENTER, stretch=False)
-        self.tree.column("target", width=210, anchor=tk.W)
-        self.tree.column("filename", width=220, anchor=tk.W)
-        self.tree.column("size", width=95, anchor=tk.E, stretch=False)
-        self.tree.column("details", width=240, anchor=tk.W)
+        # minwidth keeps columns from being squeezed to nothing; when they don't
+        # fit, the horizontal scrollbar below takes over.
+        self.tree.column("status", width=105, minwidth=105, anchor=tk.CENTER, stretch=False)
+        self.tree.column("target", width=260, minwidth=200, anchor=tk.W)
+        self.tree.column("filename", width=320, minwidth=220, anchor=tk.W)
+        self.tree.column("size", width=95, minwidth=95, anchor=tk.E, stretch=False)
+        self.tree.column("details", width=520, minwidth=360, anchor=tk.W)
 
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<Shift-Down>", lambda e: self._extend_selection(1))
@@ -684,14 +741,24 @@ class BuzzheavierGUI(tk.Tk):
         self.tree.bind("<Control-a>", self._select_all_rows)
         self.tree.bind("<Control-A>", self._select_all_rows)
         self.tree.bind("<Delete>", lambda e: self._remove_selected())
+        self.tree.bind("<Button-3>", self._show_tree_menu)
+        self.tree.bind("<Control-c>", lambda e: self._copy_tree_field("ref"))
+        self.tree.bind("<Control-C>", lambda e: self._copy_tree_field("ref"))
+        self.tree.bind("<Double-1>", lambda e: self._copy_tree_field("ref"))
 
         tree_scroll = ttk.Scrollbar(queue_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=tree_scroll.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        tree_hscroll = ttk.Scrollbar(queue_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=tree_scroll.set, xscrollcommand=tree_hscroll.set)
+        self.tree.grid(row=0, column=0, sticky=tk.NSEW)
+        tree_scroll.grid(row=0, column=1, sticky=tk.NS)
+        tree_hscroll.grid(row=1, column=0, sticky=tk.EW)
+        queue_frame.rowconfigure(0, weight=1)
+        queue_frame.columnconfigure(0, weight=1)
 
         ctrl_frame = ttk.Frame(self.download_tab)
-        ctrl_frame.pack(fill=tk.X)
+        # Bottom-packed ahead of the queue so the buttons stay visible and the
+        # queue list is what shrinks when the window is short.
+        ctrl_frame.pack(side=tk.BOTTOM, fill=tk.X, before=queue_frame)
 
         self.start_dl_btn = ttk.Button(
             ctrl_frame, text="Start Batch Download", style="Primary.TButton", command=self._start_batch_download
@@ -707,7 +774,9 @@ class BuzzheavierGUI(tk.Tk):
         ttk.Button(ctrl_frame, text="↓ Down", width=7, command=lambda: self._move_selected(1)).pack(side=tk.LEFT, padx=(0, 10))
         ttk.Button(ctrl_frame, text="Retry Failed", command=self._retry_failed).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ctrl_frame, text="Remove", command=self._remove_selected).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(ctrl_frame, text="Clear Done", command=self._clear_completed).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(ctrl_frame, text="Clear Done", command=self._clear_completed).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(ctrl_frame, text="Clear Failed", command=self._clear_failed).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(ctrl_frame, text="Clear All", command=self._clear_all).pack(side=tk.LEFT, padx=(0, 10))
 
         ttk.Button(ctrl_frame, text="Open Folder", command=self._open_dl_folder).pack(side=tk.RIGHT)
 
@@ -809,6 +878,51 @@ class BuzzheavierGUI(tk.Tk):
     # -------------------------------------------------------------------------
     # SELECTION & REORDERING
     # -------------------------------------------------------------------------
+    def _show_tree_menu(self, event):
+        row_id = self.tree.identify_row(event.y)
+        if row_id and row_id not in self.tree.selection():
+            self.tree.selection_set(row_id)
+            self.tree.focus(row_id)
+        if not self.tree.selection():
+            return "break"
+        count = len(self.tree.selection())
+        plural = "s" if count > 1 else ""
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=f"Copy URL{plural}  (Ctrl+C)", command=lambda: self._copy_tree_field("ref"))
+        menu.add_command(label=f"Copy Filename{plural}", command=lambda: self._copy_tree_field("filename"))
+        menu.add_command(label=f"Copy Details", command=lambda: self._copy_tree_field("detail"))
+        menu.add_command(label=f"Copy Whole Row{plural}", command=lambda: self._copy_tree_field("row"))
+        menu.add_separator()
+        menu.add_command(label="Select All", command=lambda: self._select_all_rows(None))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _copy_tree_field(self, field):
+        """Copy a field from the selected queue rows, one row per line."""
+        lines = []
+        for iid in self.tree.selection():
+            entry = self.queue_items.get(iid)
+            if not entry:
+                continue
+            if field == "row":
+                size = bt.fmt_bytes(entry["size_bytes"]) if entry.get("size_bytes") else "--"
+                lines.append("\t".join([entry["status"], entry["ref"], entry["filename"], size, entry["detail"]]))
+            else:
+                value = entry.get(field)
+                if value and value != "-":
+                    lines.append(str(value))
+        if not lines:
+            return "break"
+        text = "\n".join(lines)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+        self._set_live_status(f"Copied {len(lines)} item(s) to the clipboard.")
+        return "break"
+
     def _on_tree_click(self, event):
         row_id = self.tree.identify_row(event.y)
         if row_id and not (event.state & 0x0001):
@@ -1068,6 +1182,51 @@ class BuzzheavierGUI(tk.Tk):
         self._save_autosave_session()
         self._trigger_metadata_scan()
 
+    def _get_site_host(self, site_host, use_proxy):
+        """Pick the mirror once and reuse it for 10 minutes, so adding links and
+        starting a batch don't each re-measure every mirror."""
+        key = (site_host, bool(use_proxy))
+        with self._site_host_lock:
+            cached = getattr(self, "_site_host_cache", None)
+            if cached and cached[0] == key and time.time() - cached[2] < 600:
+                return cached[1]
+            host = bt.resolve_site_host(site_host, use_proxy=use_proxy)
+            self._site_host_cache = (key, host, time.time())
+            return host
+
+    def _verify_now(self):
+        """Open the human-check window right away for the first unfinished link,
+        then re-run the size check with the verified session."""
+        if getattr(self, "_verify_running", False):
+            return
+        refs = [
+            self.queue_items[iid]["ref"]
+            for iid in self.tree.get_children()
+            if self.queue_items.get(iid, {}).get("status") in ("Pending", "Paused", "Failed")
+        ]
+        if not refs:
+            messagebox.showinfo("Nothing to Verify", "Add a Buzzheavier link to the queue first.")
+            return
+        self._verify_running = True
+        use_proxy = self.use_proxy_var.get()
+        site_host = self.site_host_var.get()
+
+        def worker():
+            try:
+                file_id = bt.parse_url_or_id(refs[0])
+                host = self._get_site_host(site_host, use_proxy)
+                self._log(f"Opening the human check for {file_id}...")
+                result = buzzheavier_browser.resolve_in_browser(file_id, host)
+                bt.apply_browser_session(result.get("user_agent"), result.get("cookies"))
+                self._log("Human check passed. Checking sizes again...")
+                self.after(0, self._trigger_metadata_scan)
+            except Exception as exc:
+                self._log(f"Human check did not finish: {exc}")
+            finally:
+                self._verify_running = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _trigger_metadata_scan(self):
         if self._meta_scan_running or self.is_running:
             return
@@ -1089,13 +1248,10 @@ class BuzzheavierGUI(tk.Tk):
         ).start()
 
     def _run_metadata_scan(self, item_ids, use_proxy, site_host):
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
         redirector = StdoutRedirector(self._log, lambda _: None)
-        sys.stdout = redirector
-        sys.stderr = redirector
+        self._stdout_router.push(redirector, 1)
         try:
-            resolved_host = bt.resolve_site_host(site_host, use_proxy=use_proxy)
+            resolved_host = self._get_site_host(site_host, use_proxy)
             for iid in item_ids:
                 if self.is_running or iid not in self.queue_items:
                     break
@@ -1110,10 +1266,10 @@ class BuzzheavierGUI(tk.Tk):
                             redirect = bt.resolve_direct_download_url(ref, use_proxy=use_proxy)
                         except Exception:
                             file_id = bt.parse_url_or_id(ref)
-                            redirect = bt.resolve_download_target(file_id, use_proxy=use_proxy, site_host=resolved_host)
+                            redirect = bt.resolve_download_target(file_id, use_proxy=use_proxy, site_host=resolved_host, allow_browser=False)
                     else:
                         file_id = bt.parse_url_or_id(ref)
-                        redirect = bt.resolve_download_target(file_id, use_proxy=use_proxy, site_host=resolved_host)
+                        redirect = bt.resolve_download_target(file_id, use_proxy=use_proxy, site_host=resolved_host, allow_browser=False)
 
                     _, filename, total = bt.direct_url_metadata(redirect, use_proxy=use_proxy)
                     self._update_row(
@@ -1123,13 +1279,17 @@ class BuzzheavierGUI(tk.Tk):
                         detail="Ready" if total else "Ready (size unknown)",
                     )
                     self._update_telemetry()
+                except bt.CloudflareChallenge:
+                    # Don't pop up the verification window just for a size check.
+                    self._update_row(iid, detail="Size unknown: needs the human check (Verify Now or Start).")
+                    self._log("Size check skipped: Buzzheavier is showing a 'verify you are human' check. Click Verify Now or Start Batch Download to open it.")
+                    break
                 except Exception as exc:
                     self._update_row(iid, detail=f"Metadata check failed: {exc}")
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log(f"Size check stopped: {exc}")
         finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
+            self._stdout_router.remove(redirector)
             self._meta_scan_running = False
             self._save_autosave_session()
 
@@ -1179,10 +1339,32 @@ class BuzzheavierGUI(tk.Tk):
         self._save_autosave_session()
 
     def _clear_completed(self):
-        to_remove = [iid for iid, entry in self.queue_items.items() if entry["status"] == "Completed"]
+        self._clear_where(lambda entry: entry["status"] == "Completed")
+
+    def _clear_failed(self):
+        self._clear_where(lambda entry: entry["status"] == "Failed")
+
+    def _clear_all(self):
+        if self.is_running:
+            messagebox.showwarning("Busy", "Pause or stop the active transfer before clearing the queue.")
+            return
+        if not self.queue_items:
+            return
+        if not messagebox.askyesno(
+            "Clear All",
+            f"Remove all {len(self.queue_items)} item(s) from the queue?\n\n"
+            "Files already downloaded and partial .part files are not deleted.",
+        ):
+            return
+        self._clear_where(lambda entry: True)
+
+    def _clear_where(self, predicate):
+        to_remove = [iid for iid, entry in self.queue_items.items() if predicate(entry)]
         for iid in to_remove:
             self.tree.delete(iid)
             self.queue_items.pop(iid, None)
+        if to_remove:
+            self._log(f"Removed {len(to_remove)} item(s) from the queue.")
         self._update_telemetry()
         self._save_autosave_session()
 
@@ -1373,10 +1555,84 @@ class BuzzheavierGUI(tk.Tk):
     # -------------------------------------------------------------------------
     # UI HELPERS & LOG TOGGLE
     # -------------------------------------------------------------------------
+    def _fit_window_to_content(self):
+        """Open tall enough to show everything (Windows display scaling makes the
+        content taller than the old fixed 760 px), without exceeding the screen."""
+        self.update_idletasks()
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        width = min(max(1040, self.winfo_reqwidth()), screen_w - 40)
+        height = min(max(760, self.winfo_reqheight()), screen_h - 80)
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - 80 - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        if self.winfo_reqheight() > screen_h - 80:
+            try:
+                self.state("zoomed")
+            except tk.TclError:
+                pass
+
+    def _install_edit_context_menu(self):
+        """Right-click Cut / Copy / Paste / Select All for every text box."""
+        menu = tk.Menu(self, tearoff=0)
+        self._edit_menu = menu
+
+        def show(event):
+            widget = event.widget
+            try:
+                state = str(widget.cget("state"))
+            except tk.TclError:
+                state = "normal"
+            editable = state not in ("disabled", "readonly")
+            try:
+                has_clip = bool(self.clipboard_get())
+            except tk.TclError:
+                has_clip = False
+            menu.delete(0, tk.END)
+            menu.add_command(label="Cut", command=lambda: widget.event_generate("<<Cut>>"),
+                             state=tk.NORMAL if editable else tk.DISABLED)
+            menu.add_command(label="Copy", command=lambda: widget.event_generate("<<Copy>>"))
+            menu.add_command(label="Paste", command=lambda: widget.event_generate("<<Paste>>"),
+                             state=tk.NORMAL if editable and has_clip else tk.DISABLED)
+            menu.add_separator()
+            menu.add_command(label="Select All", command=lambda: self._select_all_in(widget))
+            widget.focus_set()
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+
+        for cls in ("Text", "Entry", "TEntry", "TSpinbox", "Spinbox"):
+            self.bind_class(cls, "<Button-3>", show, add="+")
+
+    def _select_all_in(self, widget):
+        try:
+            if isinstance(widget, tk.Text):
+                widget.tag_add(tk.SEL, "1.0", tk.END)
+                widget.mark_set(tk.INSERT, "1.0")
+            else:
+                widget.select_range(0, tk.END)
+                widget.icursor(tk.END)
+        except tk.TclError:
+            pass
+
+    def _copy_log(self):
+        text = self.log_text.get("1.0", tk.END).strip()
+        if not text:
+            messagebox.showinfo("Log Empty", "There is nothing in the log yet.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()  # keep the clipboard contents after the app loses focus
+        self._set_live_status(f"Copied {len(text.splitlines())} log line(s) to the clipboard.")
+
     def _toggle_log(self):
         self._log_expanded = not self._log_expanded
         if self._log_expanded:
             self.log_container.pack(fill=tk.BOTH, expand=True)
+            self.log_text.configure(height=12)
+            self.log_text.see(tk.END)
             self.toggle_log_btn.configure(text="Hide Log ▲")
         else:
             self.log_container.pack_forget()
@@ -1499,19 +1755,18 @@ class BuzzheavierGUI(tk.Tk):
         ).start()
 
     def _run_download_batch(self, item_ids, out_dir, threads, use_proxy, site_host):
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
         old_confirm = bt.confirm_download_start
         redirector = StdoutRedirector(self._log, self._set_live_status, self._on_active_bytes_progress)
-        sys.stdout = redirector
-        sys.stderr = redirector
+        self._stdout_router.push(redirector, 2)
         bt.confirm_download_start = lambda *args, **kwargs: True
 
         completed_count = 0
         failed_count = 0
 
         try:
-            resolved_host = bt.resolve_site_host(site_host, use_proxy=use_proxy)
+            if item_ids:
+                self._update_row(item_ids[0], status="Resolving...", detail="Choosing mirror", tag="Active")
+            resolved_host = self._get_site_host(site_host, use_proxy)
             for idx, iid in enumerate(item_ids, 1):
                 if self.stop_requested:
                     self._update_row(iid, status="Paused", detail="Paused by user", tag="Paused")
@@ -1570,6 +1825,13 @@ class BuzzheavierGUI(tk.Tk):
                     )
                     self._update_telemetry()
                     self.after(0, self._save_autosave_session)
+                except bt.DownloadCancelled:
+                    self.active_item_id = None
+                    self.active_item_done_bytes = 0
+                    self._log(f"Paused ({ref}). The partial file is kept and will resume.")
+                    self._update_row(iid, status="Paused", detail="Paused by user", tag="Paused")
+                    self._update_telemetry()
+                    self.after(0, self._save_autosave_session)
                 except Exception as exc:
                     failed_count += 1
                     self.active_item_id = None
@@ -1586,8 +1848,7 @@ class BuzzheavierGUI(tk.Tk):
         except Exception as fatal_exc:
             self._log(f"Batch worker error: {fatal_exc}\n{traceback.format_exc()}")
         finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
+            self._stdout_router.remove(redirector)
             bt.confirm_download_start = old_confirm
             self._set_busy_state(False)
             self.after(0, self._save_autosave_session)
@@ -1643,12 +1904,9 @@ class BuzzheavierGUI(tk.Tk):
         threading.Thread(target=self._run_upload, args=(params,), daemon=True).start()
 
     def _run_upload(self, params):
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
         old_confirm = bt.confirm_upload_start
         redirector = StdoutRedirector(self._log, self._set_live_status)
-        sys.stdout = redirector
-        sys.stderr = redirector
+        self._stdout_router.push(redirector, 2)
         bt.confirm_upload_start = lambda *args, **kwargs: True
 
         try:
@@ -1662,12 +1920,31 @@ class BuzzheavierGUI(tk.Tk):
             self._log(f"Upload error: {exc}\n{traceback.format_exc()}")
             self.after(0, lambda: messagebox.showerror("Upload Failed", str(exc)))
         finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
+            self._stdout_router.remove(redirector)
             bt.confirm_upload_start = old_confirm
             self._set_busy_state(False)
 
 
+_APP = None
+
+
+def _browser_resolver(file_id, site_host):
+    app = _APP
+    iid = getattr(app, "active_item_id", None) if app else None
+    if iid:
+        app._update_row(iid, status="Verifying...", detail="Tick the box in the verification window", tag="Active")
+    result = buzzheavier_browser.resolve_in_browser(file_id, site_host, log=print)
+    if iid:
+        app._update_row(iid, status="Resolving...", detail="Verified, fetching file info", tag="Active")
+    return result
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == buzzheavier_browser.HELPER_FLAG:
+        # Re-launched by buzzheavier_browser to show the verification window.
+        buzzheavier_browser.helper_main(sys.argv[2:])
+        sys.exit(0)
+    bt.BROWSER_RESOLVER = _browser_resolver
     app = BuzzheavierGUI()
+    _APP = app
     app.mainloop()
